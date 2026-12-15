@@ -1,5 +1,5 @@
 // ==========================================
-// 【Migration_PartTime】定期非常勤 次年度移行ロジック（0行エラー完全防止版）
+// 【Migration_PartTime】定期非常勤 次年度移行ロジック（常勤と完全同型・現行マスタコピー版）
 // ==========================================
 
 function createPartTimeMigrationSheet(targetYear) {
@@ -7,150 +7,148 @@ function createPartTimeMigrationSheet(targetYear) {
   const currentYearNum = nextYearNum - 1;
 
   const srcSheetName = `定期非常勤${currentYearNum}年度`;
-  const destSheetName = `(調整中)定期非常勤${nextYearNum}年度`;
-  const templateSheetName = "テンプレート";
+  // ★シート命名規則も常勤と同じ「(調整)定期非常勤XXXX年度」に統一（旧「(調整中)...」があれば自動置換）
+  const destSheetName = `(調整)定期非常勤${nextYearNum}年度`;
+  const legacyDestSheetName = `(調整中)定期非常勤${nextYearNum}年度`;
 
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const srcSheet = ss.getSheetByName(srcSheetName);
   if (!srcSheet) throw new Error(`移行元シート「${srcSheetName}」が見つかりません。`);
 
-  const srcLastRow = srcSheet.getLastRow();
-  const srcLastCol = srcSheet.getLastColumn();
-  if (srcLastRow < 2 || srcLastCol < 1) {
+  const lastRow = srcSheet.getLastRow();
+  const lastCol = srcSheet.getLastColumn();
+  if (lastRow < 2 || lastCol < 1) {
     throw new Error(`シート「${srcSheetName}」にデータが存在しません。`);
   }
 
-  const destSS = SpreadsheetApp.openById(MIGRATION_DEST_ID);
-  const templateSheet = destSS.getSheetByName(templateSheetName);
-  if (!templateSheet) {
-    throw new Error(`移行先スプレッドシートに「${templateSheetName}」シートが見つかりません。`);
+  const data = srcSheet.getRange(1, 1, lastRow, lastCol).getValues();
+  const headers = data[0].map(h => String(h).trim());
+
+  const idxName = headers.indexOf("医師名");
+  const idxRetire = headers.indexOf("退職日");
+  const idxRemarks = headers.indexOf("勤務備考");
+  const idxBreakRemarks = headers.findIndex(h => h.includes("勤務備考") && h.includes("休憩あり"));
+  const idxWage = headers.indexOf("契約時給");
+  const idxWeeklyHours = headers.indexOf("週労働");
+  const idxNextChange = headers.findIndex(h => h.includes("次年度用") || h.includes("前年度からの変更"));
+  const idxInitShift = headers.indexOf("当初シフト(期間)");
+  const idxChangeShift1 = headers.indexOf("変更シフト1(期間)");
+
+  if (idxName === -1 || idxRemarks === -1) {
+    throw new Error(`シート「${srcSheetName}」に必須列（医師名 / 勤務備考）がありません。`);
   }
 
-  const tmplMaxCols = templateSheet.getLastColumn();
-  if (tmplMaxCols < 1) throw new Error(`「${templateSheetName}」シートに見出し列がありません。`);
-
-  const tmplHeaders = templateSheet.getRange(1, 1, 1, tmplMaxCols).getValues()[0];
-
-  let templateRuleText = "";
-  const ruleIdx = tmplHeaders.findIndex(h => String(h).includes("ルール"));
-  if (ruleIdx > -1 && templateSheet.getLastRow() >= 2) {
-    templateRuleText = templateSheet.getRange(2, ruleIdx + 1).getValue();
-  }
-
-  const data = srcSheet.getRange(1, 1, srcLastRow, srcLastCol).getValues();
-  const headers = data[0];
-  const hMap = {};
-  headers.forEach((h, i) => { hMap[String(h).trim()] = i; });
-
-  const idxName = hMap["医師名"];
-  const idxRetire = hMap["退職日"];
-  const idxNextChange = headers.findIndex(h => String(h).includes("次年度用") || String(h).includes("前年度からの変更"));
-  const idxRemarks = hMap["勤務備考"];
+  // 「※2026のみ※備考欄」のような前年度限定列は値をクリア対象にする
+  const prevYearOnlyCols = [];
+  headers.forEach((h, idx) => {
+    if (h.includes(`${currentYearNum}のみ`)) prevYearOnlyCols.push(idx);
+  });
 
   const outputRows = [];
-  let rowCount = 1;
 
   for (let i = 1; i < data.length; i++) {
     const row = data[i];
-    if (idxName !== undefined && !String(row[idxName]).trim()) continue;
+    const docName = String(row[idxName] || "").trim();
+    if (!docName || docName === "★雛形") continue;
 
-    const retireDate = idxRetire !== undefined ? row[idxRetire] : "";
+    // 退職者の除外
+    const retireDate = idxRetire > -1 ? row[idxRetire] : "";
     const nextChange = idxNextChange > -1 ? String(row[idxNextChange] || "").trim() : "";
-
     if (retireDate instanceof Date) continue;
     if (retireDate && String(retireDate).trim() !== "") continue;
     if (nextChange.includes("退職") || nextChange.includes("満了")) continue;
 
-    const currentShiftText = idxRemarks !== undefined ? row[idxRemarks] : "";
-    const isChange = (nextChange === "あり");
+    const newRow = [...row];
+    // 先頭列（空見出し または "番号" / "No"）の連番振り直し
+    if (headers[0] === "" || headers[0] === "番号" || /^no\.?$/i.test(headers[0])) {
+      newRow[0] = outputRows.length + 1;
+    }
 
-    const newRow = new Array(tmplMaxCols).fill("");
+    // 前年度限定列の値をクリア
+    prevYearOnlyCols.forEach(cIdx => { newRow[cIdx] = ""; });
 
-    for (let c = 0; c < tmplMaxCols; c++) {
-      const th = String(tmplHeaders[c]).trim();
-
-      if (th === "番号") {
-        newRow[c] = rowCount;
-      } else if (th === "退職日") {
+    // シフト展開列（当初シフト以降）は一旦クリア
+    if (idxInitShift > -1) {
+      for (let c = idxInitShift; c < newRow.length; c++) {
         newRow[c] = "";
-      } else if (th.includes("保留")) {
-        newRow[c] = isChange ? true : false;
-      } else if (th.includes("対応不要")) {
-        newRow[c] = false;
-      } else if (th.includes("記入例")) {
-        newRow[c] = currentShiftText;
-      } else if (th.includes("ルール")) {
-        newRow[c] = templateRuleText;
-      } else if (th.includes("提案シフト")) {
-        newRow[c] = isChange ? "" : generateKamikiShiftText(currentShiftText, nextYearNum);
-      } else if (th === "契約時給") {
-        newRow[c] = "時給表どおり";
-      } else if (hMap[th] !== undefined) {
-        newRow[c] = row[hMap[th]];
       }
     }
 
+    const isChange = (nextChange === "あり");
+    if (isChange) {
+      newRow[idxRemarks] = "";
+      if (idxBreakRemarks > -1) newRow[idxBreakRemarks] = "";
+      if (idxWeeklyHours > -1) newRow[idxWeeklyHours] = "";
+    } else {
+      // 定期非常勤は次年度上期（4/1～9/30）の期間で最新シフトブロックを引き継ぐ
+      const newTerm = `${nextYearNum}/04/01～${nextYearNum}/09/30`;
+      const updatedRemarks = buildNextYearShiftText_(row[idxRemarks], newTerm);
+      newRow[idxRemarks] = updatedRemarks;
+
+      if (idxBreakRemarks > -1) {
+        newRow[idxBreakRemarks] = (typeof generateTextWithBreak === 'function')
+          ? generateTextWithBreak(updatedRemarks)
+          : buildNextYearShiftText_(row[idxBreakRemarks] || updatedRemarks, newTerm);
+      }
+    }
+
+    // 契約時給が空欄の場合のみデフォルト「時給表どおり」を補完（特別時給などが入っている場合はそのまま維持）
+    if (idxWage > -1 && !String(newRow[idxWage] || "").trim()) {
+      newRow[idxWage] = "時給表どおり";
+    }
+
     outputRows.push(newRow);
-    rowCount++;
   }
 
-  // 同名シートがある場合は一時リネームしてから新シート作成後に削除（シート0枚エラー回避）
+  // 移行先スプレッドシートへ現行マスタを丸ごとコピー（ヘッダー構成・書式を完全維持）
+  const destSS = SpreadsheetApp.openById(MIGRATION_DEST_ID);
   const existingSheet = destSS.getSheetByName(destSheetName);
+  const legacySheet = destSS.getSheetByName(legacyDestSheetName);
   if (existingSheet) existingSheet.setName(`${destSheetName}_旧_${Date.now()}`);
+  if (legacySheet) legacySheet.setName(`${legacyDestSheetName}_旧_${Date.now()}`);
 
-  const newSheet = templateSheet.copyTo(destSS);
+  const newSheet = srcSheet.copyTo(destSS);
   newSheet.setName(destSheetName);
   newSheet.showSheet();
 
   if (existingSheet) destSS.deleteSheet(existingSheet);
+  if (legacySheet) destSS.deleteSheet(legacySheet);
 
-  // ヘッダーの動的書き換え
-  const headerValues = [...tmplHeaders];
-  for (let c = 0; c < headerValues.length; c++) {
-    if (String(headerValues[c]).includes("記入例")) {
-      headerValues[c] = `${currentYearNum}年度シフト（通期）記入例`;
-    } else if (String(headerValues[c]).includes("提案シフト")) {
-      headerValues[c] = `${nextYearNum}年度提案シフト`;
+  // 前年度の「変更シフト1(期間)」以降の余分な履歴列を削除し、「当初シフト(期間)〜合計」までの基本構造に揃える
+  if (idxChangeShift1 > -1) {
+    const currentCols = newSheet.getMaxColumns();
+    const deleteStartCol = idxChangeShift1 + 1;
+    if (currentCols >= deleteStartCol) {
+      newSheet.deleteColumns(deleteStartCol, currentCols - deleteStartCol + 1);
     }
   }
-  newSheet.getRange(1, 1, 1, tmplMaxCols).setValues([headerValues]);
 
-  // 既存データのクリア（2行目以降が存在する場合のみ）
-  let currentMaxRows = newSheet.getMaxRows();
-  if (currentMaxRows > 1) {
-    newSheet.getRange(2, 1, currentMaxRows - 1, tmplMaxCols).clearContent();
+  const finalColCount = newSheet.getMaxColumns();
+  const trimmedRows = outputRows.map(r => r.slice(0, finalColCount));
+
+  // 既存データ行のクリア
+  let maxRows = newSheet.getMaxRows();
+  if (maxRows > 1 && finalColCount > 0) {
+    const clearRange = newSheet.getRange(2, 1, maxRows - 1, finalColCount);
+    clearRange.clearContent();
+    clearRange.setBackground(null);
   }
 
-  // データ書き込みと行数の安全な調整（行数0エラー防止）
-  if (outputRows.length > 0) {
-    const requiredRows = outputRows.length + 1;
-    if (currentMaxRows < requiredRows) {
-      newSheet.insertRowsAfter(currentMaxRows, requiredRows - currentMaxRows);
+  // 新データの書き込みと行数最適化（0行エラー完全防止）
+  if (trimmedRows.length > 0) {
+    const requiredRows = trimmedRows.length + 1;
+    if (maxRows < requiredRows) {
+      newSheet.insertRowsAfter(maxRows, requiredRows - maxRows);
     }
-    newSheet.getRange(2, 1, outputRows.length, tmplMaxCols).setValues(outputRows);
+    newSheet.getRange(2, 1, trimmedRows.length, finalColCount).setValues(trimmedRows);
 
-    currentMaxRows = newSheet.getMaxRows();
-    if (currentMaxRows > requiredRows) {
-      newSheet.deleteRows(requiredRows + 1, currentMaxRows - requiredRows);
+    maxRows = newSheet.getMaxRows();
+    if (maxRows > requiredRows) {
+      newSheet.deleteRows(requiredRows + 1, maxRows - requiredRows);
     }
-  } else if (currentMaxRows > 2) {
-    newSheet.deleteRows(3, currentMaxRows - 2);
+  } else if (maxRows > 2) {
+    newSheet.deleteRows(3, maxRows - 2);
   }
 
-  return outputRows.length;
-}
-
-/**
- * 上期固定の日付変換（最新ブロックを抽出し 4/1～9/30 に変換）
- */
-function generateKamikiShiftText(text, nextYear) {
-  if (!text) return "";
-  const blocks = String(text).trim().split(/\n\s*\n/);
-  const latestBlock = blocks[blocks.length - 1];
-  const targetTerm = `${nextYear}/04/01～${nextYear}/09/30`;
-
-  if (/\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2}.*?[\n\r]/.test(latestBlock)) {
-    return latestBlock.replace(/\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2}.*?[\n\r]/, targetTerm + "\n");
-  }
-  return targetTerm + "\n" + latestBlock;
+  return trimmedRows.length;
 }
