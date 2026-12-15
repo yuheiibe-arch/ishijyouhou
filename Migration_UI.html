@@ -10,28 +10,28 @@
       select, input[type="text"] { width: 100%; padding: 10px; border: 1px solid #ccc; border-radius: 4px; box-sizing: border-box; font-size: 14px; }
       .radio-group label { display: inline-block; margin-right: 15px; font-weight: normal; cursor: pointer; }
       .radio-group input { margin-right: 5px; }
-      
+
       button {
-        width: 100%; padding: 12px; border: none; border-radius: 4px; 
+        width: 100%; padding: 12px; border: none; border-radius: 4px;
         background-color: #4285f4; color: white; font-size: 16px; font-weight: bold; cursor: pointer;
         transition: background-color 0.2s;
       }
       button:hover { background-color: #357ae8; }
       button:disabled { background-color: #ccc; cursor: not-allowed; }
-      
+
       .note { font-size: 12px; color: #666; margin-top: 5px; }
-      #status { margin-top: 15px; color: #d32f2f; font-weight: bold; font-size: 13px; text-align: center; height: 20px; }
+      #status { margin-top: 15px; color: #d32f2f; font-weight: bold; font-size: 13px; text-align: center; min-height: 20px; }
     </style>
   </head>
   <body>
     <h3>次年度移行シート作成</h3>
 
     <div class="group">
-      <label>作成する年度</label>
+      <label>作成する次年度（自動判定）</label>
       <select id="yearSelect">
         <option>読み込み中...</option>
       </select>
-      <div class="note">※カレンダーソースから未来の年度を取得しています</div>
+      <div class="note">※現在のマスタシートから移行可能な次年度を自動選択しています</div>
     </div>
 
     <div class="group">
@@ -47,29 +47,31 @@
     <div id="status"></div>
 
     <script>
-      // 初期化：年度リストの取得
       window.onload = function() {
         google.script.run
           .withSuccessHandler(populateYears)
           .withFailureHandler(showError)
-          .getAvailableYears();
+          .getMigrationYearInfo();
       };
 
-      function populateYears(years) {
+      function populateYears(info) {
         const select = document.getElementById('yearSelect');
         select.innerHTML = "";
+        const years = (info && info.years) ? info.years : [];
+
         if (years.length === 0) {
           const opt = document.createElement('option');
-          opt.text = "選択可能な年度がありません";
+          opt.text = "移行元の年度シートが見つかりません";
           select.add(opt);
           document.getElementById('runBtn').disabled = true;
           return;
         }
-        
+
         years.forEach(y => {
           const opt = document.createElement('option');
           opt.value = y;
           opt.text = y;
+          if (info.recommended && y === info.recommended) opt.selected = true;
           select.add(opt);
         });
       }
@@ -84,7 +86,8 @@
 
         btn.disabled = true;
         btn.textContent = "作成中...";
-        status.textContent = "処理には数分かかる場合があります";
+        status.style.color = "#1a73e8";
+        status.textContent = "処理中です（数十秒〜数分かかる場合があります）...";
 
         google.script.run
           .withSuccessHandler(onComplete)
@@ -96,13 +99,14 @@
           .executeMigration(year, target);
       }
 
-      function onComplete(result) {
-        // 完了したらダイアログを閉じる（サーバー側で完了メッセージを出すため）
+      function onComplete() {
         google.script.host.close();
       }
 
       function showError(e) {
-        document.getElementById('status').textContent = "エラー: " + e.message;
+        const status = document.getElementById('status');
+        status.style.color = "#d32f2f";
+        status.textContent = "エラー: " + e.message;
       }
     </script>
   </body>

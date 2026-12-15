@@ -1,18 +1,28 @@
 // ==========================================
-// 【Utils】共通ヘルパー関数群 (新旧全スクリプトで共有)
+// 【Utils】共通ヘルパー関数群（一本化・動的年度対応版）
 // ==========================================
 
 /**
- * 備考欄解析（最強パーサー統合版）
- * 第○週や全角数字を完璧に読み取り、ブロック配列を返す
+ * 現在の会計年度（西暦4桁）を返す
  */
-function parseRemarksRobust(text) {
+function getCurrentFiscalYearNum_() {
+  const now = new Date();
+  return (now.getMonth() + 1 >= 4) ? now.getFullYear() : now.getFullYear() - 1;
+}
+
+/**
+ * 備考欄解析（最強パーサー統合版）
+ */
+function parseRemarksRobust(text, targetYearNum) {
   if (!text) return [];
+  const fy = targetYearNum ? parseInt(String(targetYearNum).replace("年度", ""), 10) : getCurrentFiscalYearNum_();
+  const defaultStart = new Date(`${fy}/04/01`);
+
   text = String(text).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   const lines = text.split("\n");
   const blocks = [];
-   
-  let currentBlock = { startDate: new Date("2025/04/01"), hours: [0,0,0,0,0,0,0], hasHours: false, weekRules: {} };
+
+  let currentBlock = { startDate: defaultStart, hours: [0, 0, 0, 0, 0, 0, 0], hasHours: false, weekRules: {} };
   let isDateFound = false;
 
   lines.forEach(line => {
@@ -34,12 +44,12 @@ function parseRemarksRobust(text) {
         blocks.push(currentBlock);
       }
       const newDate = new Date(`${dateMatch[1]}/${dateMatch[2]}/${dateMatch[3]}`);
-      currentBlock = { startDate: newDate, hours: [0,0,0,0,0,0,0], hasHours: false, weekRules: {} };
+      currentBlock = { startDate: newDate, hours: [0, 0, 0, 0, 0, 0, 0], hasHours: false, weekRules: {} };
       isDateFound = true;
-      return; 
+      return;
     }
 
-    // 2. 労働時間の計算（全角ハイフン・波ダッシュ対応）
+    // 2. 労働時間の計算
     let startH, startM, endH, endM;
     let validTime = false;
     const timeRegexColon = /(\d{1,2})[:：](\d{2})\s*[～~〜\-\u2010\u2011\u2013\u2014\u2212\uFF0D]\s*(\d{1,2})[:：](\d{2})/;
@@ -58,41 +68,38 @@ function parseRemarksRobust(text) {
         validTime = true;
       }
     }
-    
+
     if (!validTime) return;
 
     let workMinutes = (endH * 60 + endM) - (startH * 60 + startM);
-    // 13:00〜15:00を跨いでいたら休憩を2時間引く
-    let sDecimal = startH + (startM / 60);
-    let eDecimal = endH + (endM / 60);
+    const sDecimal = startH + (startM / 60);
+    const eDecimal = endH + (endM / 60);
     if (sDecimal <= 13 && eDecimal >= 15) {
       workMinutes -= 120;
     }
     const workHours = parseFloat((workMinutes / 60).toFixed(2));
     if (workHours <= 0) return;
 
-    // 3. 曜日と「週指定」の最強抽出ロジック（全角数字対応）
-    let tWithoutLoc = line.replace(/【.*?】/, "");
-    let dowMatch = tWithoutLoc.match(/(月|火|水|木|金|土|日)曜?日?/);
-    
+    // 3. 曜日と週指定の抽出
+    const tWithoutLoc = line.replace(/【.*?】/, "");
+    const dowMatch = tWithoutLoc.match(/(月|火|水|木|金|土|日)曜?日?/);
+
     if (dowMatch) {
-      let dayOfWeek = dowMatch[1];
-      const dowMap = {"月":0, "火":1, "水":2, "木":3, "金":4, "土":5, "日":6};
-      let dayIndex = dowMap[dayOfWeek];
-      
-      let beforeDow = tWithoutLoc.split(dowMatch[0])[0];
-      let targetWeeks = [1, 2, 3, 4, 5]; // デフォルトは毎週
-      
+      const dayOfWeek = dowMatch[1];
+      const dowMap = { "月": 0, "火": 1, "水": 2, "木": 3, "金": 4, "土": 5, "日": 6 };
+      const dayIndex = dowMap[dayOfWeek];
+
+      const beforeDow = tWithoutLoc.split(dowMatch[0])[0];
+      let targetWeeks = [1, 2, 3, 4, 5];
+
       if (!beforeDow.includes("毎週")) {
-        // 全角数字を半角に変換してから根こそぎ拾う
-        let normalized = beforeDow.replace(/[０-９]/g, s => String.fromCharCode(s.charCodeAt(0) - 0xFEE0));
-        let digits = normalized.match(/\d/g);
+        const normalized = beforeDow.replace(/[０-９]/g, s => String.fromCharCode(s.charCodeAt(0) - 0xFEE0));
+        const digits = normalized.match(/\d/g);
         if (digits) {
           targetWeeks = digits.map(Number).filter(n => n >= 1 && n <= 5);
         }
       }
 
-      // 「第○週」のルールをブロックに記憶させる
       if (targetWeeks.length > 0) {
         if (!currentBlock.weekRules[dayIndex]) currentBlock.weekRules[dayIndex] = new Set();
         targetWeeks.forEach(w => currentBlock.weekRules[dayIndex].add(w));
@@ -101,95 +108,117 @@ function parseRemarksRobust(text) {
       }
     }
   });
-   
+
   if (currentBlock.hasHours) blocks.push(currentBlock);
   return blocks;
 }
 
-// 列検索
+/**
+ * フォーム回答ヘッダーからの列検索（常勤・非常勤・第2期判定統合版）
+ */
 function findTargetIndex(headers, keywords, isFull, is2nd, isPartTime) {
   const candidates = [];
   for (let i = 0; i < headers.length; i++) {
     const h = String(headers[i]);
     if (!keywords.every(k => h.includes(k))) continue;
+
     const has2ndTag = h.includes("第2期");
     if ((is2nd && !has2ndTag) || (!is2nd && has2ndTag)) continue;
+
+    if (isFull && h.includes("定期非常勤")) continue;
+    if (isPartTime && h.includes("常勤") && !h.includes("定期非常勤")) continue;
+
     const hasPartTimeTag = h.includes("定期非常勤");
     const isShiftRelated = keywords.some(k => k.includes("勤務") || k.includes("拠点") || k.includes("曜日"));
     if (isShiftRelated) {
-        if ((isPartTime && !hasPartTimeTag) || (!isPartTime && hasPartTimeTag)) continue;
+      if ((isPartTime && !hasPartTimeTag) || (!isPartTime && hasPartTimeTag)) continue;
     }
     candidates.push(i);
   }
+  if (candidates.length === 0) return -1;
   return isFull ? candidates[candidates.length - 1] : candidates[0];
 }
 
-// 休憩計算（既存：一律2時間引くロジック ※勤怠表では使用しませんが残します）
 function calculateNetWorkMinutesStrict(startH, startM, endH, endM) {
   const start = startH * 60 + startM;
   let end = endH * 60 + endM;
   if (end < start) end += 24 * 60;
   let duration = end - start;
-  const breakStart = 13 * 60; 
-  const breakEnd = 15 * 60;   
-  if (start <= breakStart && end >= breakEnd) duration -= 120;
+  if (start <= 13 * 60 && end >= 15 * 60) duration -= 120;
   return duration;
 }
 
-// その他ヘルパー
+/**
+ * 見出し名での値取得（完全一致を最優先し、なければ部分一致）
+ */
 function getValueByHeader(headers, rowData, keyword) {
-  const index = headers.findIndex(h => String(h).includes(keyword));
+  let index = headers.findIndex(h => String(h).trim() === keyword);
+  if (index === -1) {
+    index = headers.findIndex(h => String(h).includes(keyword));
+  }
   return (index > -1) ? rowData[index] : "";
 }
+
 function removePrefix(s) {
   if (!s) return "";
   const str = String(s);
   const cleaned = str.replace(/^【[^】]+】/, '');
   return (cleaned === "") ? str.replace(/【|】/g, '') : cleaned;
 }
+
 function unifyWording(rawVal) {
-  if (!rawVal) return "ー";
+  if (!rawVal) return "勤務なし";
   const s = String(rawVal).trim();
-  if (s === "無" || s === "なし" || s === "勤務なし" || s === "無し") return "勤務なし";
-  if (s === "有" || s === "あり" || s === "勤務あり" || s === "有り") return "勤務あり";
+  if (s.includes("なし") || s.includes("休") || s.includes("無")) return "勤務なし";
+  if (s.includes("あり") || s.includes("勤") || s.includes("有")) return "勤務あり";
   return s;
 }
+
 function getDayBefore(dVal) {
   if (!dVal) return "";
   const d = new Date(dVal);
   if (isNaN(d.getTime())) return "";
-  d.setTime(d.getTime() - (24*60*60*1000));
+  d.setDate(d.getDate() - 1);
   return formatDateJp(d);
 }
+
 function formatDateJp(d) {
   if (!d) return "";
   const dt = new Date(d);
   if (isNaN(dt.getTime())) return String(d);
-  return `${dt.getFullYear()}/${dt.getMonth()+1}/${dt.getDate()}`;
-}
-function formatDate(date) { return Utilities.formatDate(date, "JST", "yyyy/MM/dd"); }
-
-// ★使用しなくなったため無効化（エラー防止のため空関数として残す）
-function checkDayContext(line, char) { 
-  return false; 
+  return `${dt.getFullYear()}/${dt.getMonth() + 1}/${dt.getDate()}`;
 }
 
+function formatDate(date) {
+  if (!date) return "";
+  return Utilities.formatDate(date, "JST", "yyyy/MM/dd");
+}
+
+function checkDayContext() {
+  return false;
+}
+
+/**
+ * 番号列の最大値+1を安全に採番
+ */
 function getNextNumber(sheet) {
   const lastRow = sheet.getLastRow();
   if (lastRow < 2) return 1;
-  const lastVal = sheet.getRange(lastRow, 1).getValue();
-  return (typeof lastVal === 'number') ? lastVal + 1 : 1;
+  const values = sheet.getRange(2, 1, lastRow - 1, 1).getValues().flat();
+  const max = values.reduce((a, b) => Math.max(Number(a) || 0, Number(b) || 0), 0);
+  return max + 1;
 }
+
 function filterBlocksByYearAndEntry(blocks, entryDate, fyEnd) {
   const result = [];
   blocks.sort((a, b) => a.startDate - b.startDate);
   for (let i = 0; i < blocks.length; i++) {
-    let block = blocks[i];
+    const block = blocks[i];
     if (block.startDate > fyEnd) continue;
-    let nextBlockStart = (i + 1 < blocks.length) ? blocks[i+1].startDate : new Date("2100/01/01");
+    const nextBlockStart = (i + 1 < blocks.length) ? blocks[i + 1].startDate : new Date("2100/01/01");
     if (nextBlockStart <= entryDate) continue;
     if (block.startDate < entryDate) {
-      let adjustedBlock = JSON.parse(JSON.stringify(block));
+      const adjustedBlock = JSON.parse(JSON.stringify(block));
       adjustedBlock.startDate = new Date(entryDate);
       result.push(adjustedBlock);
     } else {
@@ -199,36 +228,26 @@ function filterBlocksByYearAndEntry(blocks, entryDate, fyEnd) {
   return result;
 }
 
-// =======================================================
-// ★以下、勤怠自動入力用に追加した共通ヘルパー関数群★
-// =======================================================
-
 function standardizeRemarksFormat(text) {
   if (!text) return "";
   let s = String(text);
-
-  // ★全角数字を半角数字に変換（「第３」などをシステムが正しく読めるようにする）
-  s = s.replace(/[０-９]/g, function(ch) {
-    return String.fromCharCode(ch.charCodeAt(0) - 0xFEE0);
-  });
-
+  s = s.replace(/[０-９]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0));
   s = s.replace(/ /g, " ");
-  
-  // ★波ダッシュ「〜」など、あらゆるハイフン・波線系をシステム基準の「～」に強制統一
   s = s.replace(/(\d{1,2}[:：]\d{2})\s*[~〜\-ｰ\u2010\u2011\u2013\u2014\u2212]\s*(\d{1,2}[:：]\d{2})/g, "$1～$2");
   s = s.replace(/(\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2})\s*[~〜\-ｰ\u2010\u2011\u2013\u2014\u2212]\s*(\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2})/g, "$1～$2");
-  
   s = s.replace(/(曜日)\s+(\d)/g, "$1：$2");
   s = s.replace(/(曜日)(\d{1,2}[:：])/g, "$1：$2");
   return s;
 }
 
-function parseRemarksToTextBlocks(text) {
+function parseRemarksToTextBlocks(text, targetYearNum) {
   if (!text) return [];
+  const fy = targetYearNum ? parseInt(String(targetYearNum).replace("年度", ""), 10) : getCurrentFiscalYearNum_();
+  const FY_START = new Date(`${fy}/04/01`);
+  const FY_END = new Date(`${fy + 1}/03/31`);
+
   const lines = text.split("\n");
   const blocks = [];
-  const FY_START = new Date("2025/04/01");
-  const FY_END = new Date("2026/03/31");
   let currentBlock = { startDate: null, endDate: null, lines: [] };
   let hasDate = false;
 
@@ -241,69 +260,60 @@ function parseRemarksToTextBlocks(text) {
         blocks.push(currentBlock);
       }
       const parts = line.split("～");
-      let sDate = new Date(parts[0]);
-      let eDate = parts[1] ? new Date(parts[1]) : FY_END;
+      const sDate = new Date(parts[0]);
+      const eDate = parts[1] ? new Date(parts[1]) : FY_END;
       currentBlock = { startDate: sDate, endDate: eDate, lines: [] };
       hasDate = true;
-    } else {
-      if (!line.startsWith("（祝日")) {
-        currentBlock.lines.push(line);
-      }
+    } else if (!line.startsWith("（祝日")) {
+      currentBlock.lines.push(line);
     }
   });
-  if (currentBlock.lines.length > 0 || hasDate) blocks.push(currentBlock);
-  if (blocks.length === 0 && currentBlock.lines.length > 0) {
+
+  if (currentBlock.lines.length > 0 || hasDate) {
+    if (!currentBlock.startDate) {
       currentBlock.startDate = FY_START;
       currentBlock.endDate = FY_END;
-      blocks.push(currentBlock);
+    }
+    blocks.push(currentBlock);
   }
   return blocks;
 }
 
-// ★真の完全修正版：1日複数シフト＆「第○・第○」の読み落としを完全解決
 function getShiftForDay(date, shiftLines, isHoliday, hRule, isNewYear, nRule) {
-  if (isHoliday) {
-    if (hRule.match(/(無|なし|×|不可|勤務なし)/)) return "";
-  } 
-  else if (isNewYear) {
-    if (nRule.match(/(無|なし|×|不可|勤務なし)/)) return ""; 
-  }
-  
+  if (isHoliday && String(hRule).match(/(無|なし|×|不可|勤務なし)/)) return "";
+  if (isNewYear && String(nRule).match(/(無|なし|×|不可|勤務なし)/)) return "";
+
   const dayOfWeek = date.getDay();
   const weekNum = Math.floor((date.getDate() - 1) / 7) + 1;
   const jpDays = ["日", "月", "火", "水", "木", "金", "土"];
-  const targetDayStr = jpDays[dayOfWeek]; 
+  const targetDayStr = jpDays[dayOfWeek];
 
-  let matchedShifts = []; // 複数シフトを格納する配列
+  const matchedShifts = [];
 
-  for (let line of shiftLines) {
+  for (const line of shiftLines) {
     if (line.indexOf(targetDayStr + "曜日") === -1 && line.indexOf(targetDayStr + "曜") === -1) continue;
     let isMatch = false;
-    
+
     if (line.includes("毎週")) {
       isMatch = true;
     } else {
-      // ★ 最強パーサーと同じ「曜日より前にある数字を全部拾う」ロジックに完全統一！
-      let beforeDow = line.split(targetDayStr + "曜")[0];
-      // 全角数字が含まれていても半角に直す
-      let normalized = beforeDow.replace(/[０-９]/g, s => String.fromCharCode(s.charCodeAt(0) - 0xFEE0));
-      let digits = normalized.match(/\d/g);
-      
+      const beforeDow = line.split(targetDayStr + "曜")[0];
+      const normalized = beforeDow.replace(/[０-９]/g, s => String.fromCharCode(s.charCodeAt(0) - 0xFEE0));
+      const digits = normalized.match(/\d/g);
+
       if (digits) {
-        const weeks = digits.map(Number); 
+        const weeks = digits.map(Number);
         if (weeks.includes(weekNum)) isMatch = true;
       }
     }
-    
-    // 条件に合致すれば配列に追加（即終了しない）
+
     if (isMatch) {
       const formatted = formatShiftLine(line);
       if (formatted) matchedShifts.push(formatted);
     }
   }
-  
-  // 見つかったすべてのシフトを改行で繋いで返す（1つならそのまま、0なら空文字）
-  return matchedShifts.join('\n'); 
+
+  return matchedShifts.join('\n');
 }
 
 function formatShiftLine(line) {
@@ -311,53 +321,45 @@ function formatShiftLine(line) {
   const location = locMatch ? locMatch[1] : "";
   const timeMatch = line.match(/(\d{1,2})[:：](\d{2})\s*～\s*(\d{1,2})[:：](\d{2})/);
   if (timeMatch) {
-    let startH = timeMatch[1];
-    let startM = timeMatch[2];
-    let endH = timeMatch[3];
-    let endM = timeMatch[4];
-    let startStr = (startM === "00") ? startH : `${startH}:${startM}`;
-    let endStr = (endM === "00") ? endH : `${endH}:${endM}`;
+    const startH = timeMatch[1];
+    const startM = timeMatch[2];
+    const endH = timeMatch[3];
+    const endM = timeMatch[4];
+    const startStr = (startM === "00") ? startH : `${startH}:${startM}`;
+    const endStr = (endM === "00") ? endH : `${endH}:${endM}`;
     return `${location}${startStr}-${endStr}`;
   }
   return "";
 }
 
-// ★修正版：複数シフトの労働時間を合算する対応
 function calculateWorkHours_AbsoluteBreak(shiftText) {
   if (!shiftText) return 0;
-  
-  // 改行区切りで複数シフトが来る可能性があるため分割
+
   const shiftLines = shiftText.split('\n');
   let totalHours = 0;
 
-  for (let shift of shiftLines) {
+  for (const shift of shiftLines) {
     const match = shift.match(/(\d{1,2})(:(\d{2}))?-(\d{1,2})(:(\d{2}))?/);
     if (!match) continue;
-    
+
     const startH = parseInt(match[1], 10);
     const startM = match[3] ? parseInt(match[3], 10) : 0;
     const startMin = startH * 60 + startM;
-    
+
     const endH = parseInt(match[4], 10);
     const endM = match[6] ? parseInt(match[6], 10) : 0;
     let endMin = endH * 60 + endM;
-    
+
     if (endMin < startMin) endMin += 24 * 60;
-    
-    const duration = (endMin - startMin);
-    const breakStartMin = 13 * 60; 
-    const breakEndMin = 15 * 60;   
-    const overlapStart = Math.max(startMin, breakStartMin);
-    const overlapEnd = Math.min(endMin, breakEndMin);
-    
-    let breakDuration = 0;
-    if (overlapEnd > overlapStart) {
-      breakDuration = overlapEnd - overlapStart;
-    }
-    
+
+    const duration = endMin - startMin;
+    const overlapStart = Math.max(startMin, 13 * 60);
+    const overlapEnd = Math.min(endMin, 15 * 60);
+
+    const breakDuration = (overlapEnd > overlapStart) ? (overlapEnd - overlapStart) : 0;
     const netWorkMinutes = duration - breakDuration;
     totalHours += Math.max(0, netWorkMinutes / 60);
   }
-  
+
   return totalHours;
 }

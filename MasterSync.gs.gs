@@ -1,5 +1,5 @@
 // ==========================================
-// 【MasterSync】マスタへの転記・シフト展開・計算 (完全動的・医師免許対応版)
+// 【MasterSync】マスタへの転記・シフト展開・計算 (完全動的・年度ハードコード解消版)
 // ==========================================
 
 function syncAndExpandSchedule(headers, rowData, contractText, fiscalYear, contractWithBreakText) {
@@ -11,7 +11,7 @@ function syncAndExpandSchedule(headers, rowData, contractText, fiscalYear, contr
   // 1. 転記先シートの決定
   const typeIdx = headers.findIndex(h => String(h).includes("採用区分"));
   const type = (typeIdx > -1) ? rowData[typeIdx] : "";
-  
+
   const yearNum = String(fiscalYear).replace("年度", "");
   const sheetYearName = `${yearNum}年度`;
 
@@ -26,7 +26,7 @@ function syncAndExpandSchedule(headers, rowData, contractText, fiscalYear, contr
   }
 
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  let targetSheet = ss.getSheetByName(targetSheetName);
+  const targetSheet = ss.getSheetByName(targetSheetName);
 
   if (!targetSheet) {
     console.error(`エラー: 転記先シート「${targetSheetName}」が見つかりません。`);
@@ -36,48 +36,41 @@ function syncAndExpandSchedule(headers, rowData, contractText, fiscalYear, contr
   const lastCol = targetSheet.getLastColumn();
   const targetHeaders = targetSheet.getRange(1, 1, 1, lastCol).getValues()[0];
 
-  // 3. 基本データの準備（見出し名で動的取得）
+  // 2. 基本データの準備（見出し名で動的取得）
   const medId = getValueByHeader(headers, rowData, "医籍番号");
   const name = getValueByHeader(headers, rowData, "氏名") || getValueByHeader(headers, rowData, "医師名");
   const joinDate = getValueByHeader(headers, rowData, "入職日");
   const specialty = getValueByHeader(headers, rowData, "専門科") || getValueByHeader(headers, rowData, "専門");
-  
-  // ★追加：医師免許取得日の動的取得
   const licenseDate = getValueByHeader(headers, rowData, "医師免許取得日") || getValueByHeader(headers, rowData, "医師免許取得");
-
-  // ★修正：jinjer番号とシメイの取得・整形（完全動的取得）
   const jinjerId = getValueByHeader(headers, rowData, "jinjer番号") || "";
-  
-  // フリガナ列を動的に探す（「緊急連絡先」などのトラップを回避する）
+
+  // フリガナ列を動的に探す（「緊急連絡先」などを除外）
   const kanaIdx = headers.findIndex(h => {
     const title = String(h);
-    return (title.includes("フリガナ") || title.includes("シメイ") || title.includes("カナ")) 
+    return (title.includes("フリガナ") || title.includes("シメイ") || title.includes("カナ"))
            && !title.includes("緊急") && !title.includes("連絡");
   });
   const kanaRaw = (kanaIdx > -1) ? rowData[kanaIdx] : "";
   const cleanKana = String(kanaRaw).replace(/[\s \/／]/g, "").trim();
-  
+
   // 祝日・年末年始
   const holidayHeader = type === "常勤" ? "【常勤】 祝日" : "【定期非常勤】 祝日";
   const newYearHeader = type === "常勤" ? "【常勤】 年末年始" : "【定期非常勤】 年末年始";
-  
-  let rawHoliday = getValueByHeader(headers, rowData, holidayHeader);
-  if (!rawHoliday) rawHoliday = getValueByHeader(headers, rowData, "祝日");
-  
-  let rawNewYear = getValueByHeader(headers, rowData, newYearHeader);
-  if (!rawNewYear) rawNewYear = getValueByHeader(headers, rowData, "年末年始");
-  
+
+  let rawHoliday = getValueByHeader(headers, rowData, holidayHeader) || getValueByHeader(headers, rowData, "祝日");
+  let rawNewYear = getValueByHeader(headers, rowData, newYearHeader) || getValueByHeader(headers, rowData, "年末年始");
+
   const holidaySimple = convertToYesNoSimple(rawHoliday);
   const newYearSimple = convertToYesNoSimple(rawNewYear);
 
-  // ★追加：管理医師の取得・整形（常勤の場合のみ）
+  // 管理医師の取得・整形（常勤の場合のみ）
   let kanriStatus = "";
   if (type === "常勤") {
-    const kanriChoice = getValueByHeader(headers, rowData, "管理医師") || "";
+    const kanriChoice = String(getValueByHeader(headers, rowData, "管理医師") || "");
     kanriStatus = (kanriChoice.includes("管理") || kanriChoice.includes("有") || kanriChoice.includes("はい")) ? "管理" : "";
   }
 
-  // 時給の取得ロジック（あいまい検索対応）
+  // 時給の取得ロジック（定期非常勤のみ）
   let wage = "";
   if (type === "定期非常勤") {
     wage = getValueByHeader(headers, rowData, "契約時給");
@@ -91,13 +84,12 @@ function syncAndExpandSchedule(headers, rowData, contractText, fiscalYear, contr
     }
   }
 
-  // 解析と計算
-  const parsedBlocks = parseRemarksRobust(contractText);
+  // 3. 解析と計算
+  const parsedBlocks = parseRemarksRobust(contractText, yearNum);
   const calcResult = calculateMainDutyAndWeeklyHours(parsedBlocks, contractText);
-  const mainDuty = calcResult.mainDuty;   
-  const weeklyHours = calcResult.weeklyHours; 
+  const mainDuty = calcResult.mainDuty;
+  const weeklyHours = calcResult.weeklyHours;
 
-  // 転記用データマップ（シートの列名と紐付け）
   const dataMap = {
     "医籍番号": medId,
     "jinjer番号": jinjerId,
@@ -106,44 +98,44 @@ function syncAndExpandSchedule(headers, rowData, contractText, fiscalYear, contr
     "シメイ": cleanKana,
     "フリガナ": cleanKana,
     "入職日": joinDate,
-    "専門": specialty,      
-    "専門科": specialty,    
+    "専門": specialty,
+    "専門科": specialty,
     "医師免許取得": licenseDate,
     "医師免許取得日": licenseDate,
     "主務": mainDuty,
     "管理医師": kanriStatus,
-    "祝日": holidaySimple,      
-    "年末年始": newYearSimple,  
+    "祝日": holidaySimple,
+    "年末年始": newYearSimple,
     "週労働": weeklyHours,
-    "勤務備考": contractText,   
+    "勤務備考": contractText,
     "勤務備考（休憩あり）": contractWithBreakText,
     "時給": wage,
     "契約時給": wage
   };
 
-  // 5. 新規行の追加と番号採番
+  // 4. 新規行の追加と番号採番
   const lastRow = targetSheet.getLastRow();
-  let targetRowIndex = lastRow + 1; 
+  const targetRowIndex = lastRow + 1;
   const noColIdx = targetHeaders.indexOf("番号");
   if (noColIdx > -1) {
-    const newNo = getNextNumber(targetSheet); 
+    const newNo = getNextNumber(targetSheet);
     targetSheet.getRange(targetRowIndex, noColIdx + 1).setValue(newNo);
   }
 
-  // 6. 行データの書き込み
+  // 5. 行データの書き込み
   for (let i = 0; i < lastCol; i++) {
     const headerName = String(targetHeaders[i]).trim();
     if (headerName.includes("シフト") || headerName === "合計" || headerName === "月") continue;
 
-    if (dataMap.hasOwnProperty(headerName) && dataMap[headerName] !== undefined && dataMap[headerName] !== "") {
+    if (Object.prototype.hasOwnProperty.call(dataMap, headerName) && dataMap[headerName] !== undefined && dataMap[headerName] !== "") {
       targetSheet.getRange(targetRowIndex, i + 1).setValue(dataMap[headerName]);
     }
   }
 
-  // 7. シフト表展開
+  // 6. シフト表展開（年度を動的に渡す）
   const shiftStartIdx = targetHeaders.indexOf("当初シフト(期間)");
   if (shiftStartIdx > -1) {
-    writeShiftScheduleRow_Dynamic(targetSheet, targetRowIndex, parsedBlocks, shiftStartIdx + 1);
+    writeShiftScheduleRow_Dynamic(targetSheet, targetRowIndex, parsedBlocks, shiftStartIdx + 1, yearNum);
   } else {
     console.warn("「当初シフト(期間)」列が見つかりません。");
   }
@@ -152,11 +144,11 @@ function syncAndExpandSchedule(headers, rowData, contractText, fiscalYear, contr
 }
 
 function convertToYesNoSimple(text) {
-  if (!text) return "無"; 
+  if (!text) return "無";
   const t = String(text);
   if (t.includes("なし") || t.includes("休") || t.includes("無")) return "無";
   if (t.includes("あり") || t.includes("勤") || t.includes("有")) return "有";
-  return t; 
+  return t;
 }
 
 function calculateMainDutyAndWeeklyHours(blocks, text) {
@@ -165,21 +157,23 @@ function calculateMainDutyAndWeeklyHours(blocks, text) {
   }
   const firstBlock = blocks[0];
   let totalHours = 0;
-  firstBlock.hours.forEach(h => totalHours += h);
+  firstBlock.hours.forEach(h => { totalHours += h; });
   const weeklyStr = totalHours > 0 ? `${parseFloat(totalHours.toFixed(2))}h` : "";
 
   let duty = "";
   const match = text.match(/【([^】]+)】/);
-  if (match) duty = match[1]; 
+  if (match) duty = match[1];
 
   return { mainDuty: duty, weeklyHours: weeklyStr };
 }
 
-function writeShiftScheduleRow_Dynamic(sheet, row, blocks, startCol) {
+function writeShiftScheduleRow_Dynamic(sheet, row, blocks, startCol, yearNum) {
   if (!blocks || blocks.length === 0) return;
 
   const rowData = [];
-  const fyEnd = new Date("2026/03/31"); 
+  const parsedYear = parseInt(yearNum, 10);
+  const endYear = !isNaN(parsedYear) ? parsedYear + 1 : new Date().getFullYear() + 1;
+  const fyEnd = new Date(`${endYear}/03/31`);
 
   blocks.forEach((block, index) => {
     let endDate;
@@ -191,7 +185,7 @@ function writeShiftScheduleRow_Dynamic(sheet, row, blocks, startCol) {
     }
 
     rowData.push(`${formatDate(block.startDate)}～${formatDate(endDate)}`);
-    
+
     let subTotal = 0;
     block.hours.forEach(h => {
       if (h > 0) {
@@ -209,35 +203,18 @@ function writeShiftScheduleRow_Dynamic(sheet, row, blocks, startCol) {
   }
 }
 
-function formatDate(date) {
-  if (!date) return "";
-  return Utilities.formatDate(date, "JST", "yyyy/MM/dd");
-}
-
-function getNextNumber(sheet) {
-  const lastRow = sheet.getLastRow();
-  if (lastRow < 2) return 1;
-  const values = sheet.getRange(2, 1, lastRow - 1, 1).getValues().flat();
-  const max = values.reduce((a, b) => Math.max(Number(a) || 0, Number(b) || 0), 0);
-  return max + 1;
-}
-
 /**
- * ==========================================
  * 外部シートからの自動更新リクエストを受け取るWeb API
- * ==========================================
  */
 function doGet(e) {
   try {
-    // 外部シートから指定された「年度」を受け取る
-    let targetYear = e.parameter.year;
-    
-    // 指定がない場合は、シート名から最新年度を自動判別
+    let targetYear = (e && e.parameter) ? e.parameter.year : "";
+
     if (!targetYear) {
       const ss = SpreadsheetApp.getActiveSpreadsheet();
       let maxYear = 0;
       ss.getSheets().forEach(s => {
-        const match = s.getName().match(/^(\d{4})/);
+        const match = s.getName().match(/(?:常勤|定期非常勤)?(\d{4})/);
         if (match) {
           const y = parseInt(match[1], 10);
           if (y > maxYear) maxYear = y;
@@ -246,11 +223,10 @@ function doGet(e) {
       targetYear = String(maxYear);
     }
 
-    if (targetYear !== "0") {
-      // 私たちが作った「スマート更新（差分チェック）」を裏でスタートさせる！
+    if (targetYear !== "0" && typeof checkAndStartSmartSync === "function") {
       checkAndStartSmartSync(targetYear, "通年");
     }
-    
+
     return ContentService.createTextOutput("Success: SmartSync Started for " + targetYear);
   } catch (error) {
     return ContentService.createTextOutput("Error: " + error.message);
